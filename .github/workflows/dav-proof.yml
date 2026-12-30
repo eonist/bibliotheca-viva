@@ -1,0 +1,69 @@
+name: WebDAV comparison
+on:
+  push:
+    branches: [verify/blood-dav]
+permissions:
+  contents: read
+env:
+  GODOT_VERSION: 4.7.2
+jobs:
+  compare:
+    if: github.repository == 'eonist/bibliotheca-viva'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download Godot
+        run: |
+          mkdir -p ~/godot && cd ~/godot
+          curl -fsSL -o godot.zip "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          unzip -q godot.zip && rm godot.zip
+          mv Godot_v*_linux.x86_64 godot
+
+      # Builds the .godot cache (class names, imported assets) a fresh checkout doesn't have.
+      # Script errors here are left to the self-test, which names the broken files.
+      - name: Import project
+        run: timeout 300 ~/godot/godot --headless --path . --import
+
+      # Godot hangs instead of exiting when a script fails to compile, so the run has a time limit,
+      # and it only passes if the self-test printed its result.
+      - name: Run self-test
+        run: |
+          set -o pipefail
+          timeout 600 ~/godot/godot --headless --path . -- --profile=selftest --selftest 2>&1 | tee selftest.log
+          grep -q "^SELFTEST PASSED" selftest.log
+
+      - name: Start upstream WsgiDAV
+        run: |
+          pip install wsgidav cheroot
+          mkdir -p /tmp/dav
+          wsgidav --host 127.0.0.1 --port 8089 --root /tmp/dav --auth anonymous &
+          echo "REF_PID=$!" >> "$GITHUB_ENV"
+          curl --retry 5 --retry-connrefused -fsS -X PROPFIND -H 'Depth: 0' http://127.0.0.1:8089/ -o /dev/null
+      - name: Start disposable WebDAV server
+        id: dav
+        uses: blood-labs/setup-blood-dav@679af1770899fdbd85b143e28bbdd443ec05e45f # v1.0.0
+
+      - name: Compare unchanged sync suite
+        env:
+          DAV_URL: ${{ steps.dav.outputs.url }}
+        run: |
+          set -euo pipefail
+          dav=$(pgrep -x blood-dav)
+          ticks() { awk '{print $14+$15}' "/proc/$1/stat"; }
+          getconf CLK_TCK
+          for target in reference candidate candidate reference; do
+            if [[ $target == reference ]]; then
+              url=http://127.0.0.1:8089/
+              pid=$REF_PID
+            else
+              url=$DAV_URL
+              pid=$dav
+            fi
+            start=$(ticks "$pid")
+            GODOT=~/godot/godot timeout 900 scripts/dev/synctest.sh "$url" 2>&1 | tee synctest.log
+            grep -q "^ALL SYNC TESTS PASSED" synctest.log
+            echo "$target server CPU ticks for sync: $(( $(ticks "$pid") - start ))"
+          done
